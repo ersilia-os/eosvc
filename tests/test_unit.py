@@ -1,8 +1,14 @@
 import json
+from pathlib import Path
+
 import pytest
+
+from eosvc import commands
+from eosvc.s3 import s3_download_path
 
 from eosvc.constants import (
     EOSVCError,
+    EOSVCNothingFoundError,
     BUCKET_PUBLIC,
     BUCKET_PRIVATE,
     BUCKET_MODELS_PUBLIC,
@@ -332,3 +338,87 @@ class TestEnsureAccessLock:
         ensure_access_lock(tmp_path, policy, "standard")
         tmp_files = list((tmp_path / ".eosvc").glob("*.tmp"))
         assert tmp_files == []
+
+
+# ---------------------------------------------------------------------------
+# s3_download_path: missing prefixes
+# ---------------------------------------------------------------------------
+
+class _FakeS3Client:
+    """Minimal list_objects_v2 stub returning keys from a fixed inventory."""
+
+    def __init__(self, keys=()):
+        self.keys = list(keys)
+        self.downloaded = []
+
+    def list_objects_v2(self, Bucket, Prefix, **kwargs):
+        contents = [{"Key": k, "Size": 1} for k in self.keys if k.startswith(Prefix)]
+        return {"Contents": contents, "IsTruncated": False}
+
+    def download_file(self, bucket, key, dest, Callback=None):
+        self.downloaded.append(key)
+        Path(dest).write_text("x")
+
+
+class TestS3DownloadPathMissing:
+    def test_raises_nothing_found_on_empty_prefix(self, tmp_path):
+        client = _FakeS3Client()
+        with pytest.raises(EOSVCNothingFoundError):
+            s3_download_path(client, "bkt", "repo", MODEL_FRAMEWORK_FIT, tmp_path)
+
+    def test_nothing_found_is_an_eosvc_error(self, tmp_path):
+        # Subclassing matters: explicit --path downloads must still fail hard.
+        client = _FakeS3Client()
+        with pytest.raises(EOSVCError):
+            s3_download_path(client, "bkt", "repo", MODEL_FRAMEWORK_FIT, tmp_path)
+
+    def test_downloads_when_prefix_has_objects(self, tmp_path):
+        client = _FakeS3Client(["repo/model/checkpoints/w.pt"])
+        s3_download_path(client, "bkt", "repo", MODEL_CHECKPOINTS, tmp_path)
+        assert client.downloaded == ["repo/model/checkpoints/w.pt"]
+        assert (tmp_path / "model" / "checkpoints" / "w.pt").exists()
+
+
+# ---------------------------------------------------------------------------
+# cmd_download: bulk downloads skip artifact dirs that are absent in S3
+# ---------------------------------------------------------------------------
+
+class _Args:
+    def __init__(self, path):
+        self.path = path
+
+
+class TestCmdDownloadBulkSkipsMissing:
+    def _model_repo(self, tmp_path, monkeypatch):
+        (tmp_path / "access.json").write_text(
+            json.dumps({"checkpoints": "public", "fit": "public"})
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(commands, "repo_name", lambda repo_dir: "eos1234")
+        return tmp_path
+
+    def test_missing_fit_does_not_raise(self, tmp_path, monkeypatch):
+        self._model_repo(tmp_path, monkeypatch)
+        client = _FakeS3Client(["eos1234/model/checkpoints/w.pt"])
+        monkeypatch.setattr(commands, "s3_for_read", lambda bucket, repo_dir: client)
+
+        commands.cmd_download(_Args("."))  # must not raise
+
+        assert client.downloaded == ["eos1234/model/checkpoints/w.pt"]
+
+    def test_both_missing_does_not_raise(self, tmp_path, monkeypatch):
+        self._model_repo(tmp_path, monkeypatch)
+        client = _FakeS3Client([])
+        monkeypatch.setattr(commands, "s3_for_read", lambda bucket, repo_dir: client)
+
+        commands.cmd_download(_Args("."))  # must not raise
+
+        assert client.downloaded == []
+
+    def test_explicit_missing_path_still_raises(self, tmp_path, monkeypatch):
+        self._model_repo(tmp_path, monkeypatch)
+        client = _FakeS3Client(["eos1234/model/checkpoints/w.pt"])
+        monkeypatch.setattr(commands, "s3_for_read", lambda bucket, repo_dir: client)
+
+        with pytest.raises(EOSVCError):
+            commands.cmd_download(_Args("model/framework/fit"))

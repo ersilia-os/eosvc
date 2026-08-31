@@ -3,7 +3,12 @@ from botocore import UNSIGNED
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-from eosvc.constants import EOSVCError, BUCKET_PUBLIC, BUCKET_MODELS_PUBLIC
+from eosvc.constants import (
+  EOSVCError,
+  EOSVCNothingFoundError,
+  BUCKET_PUBLIC,
+  BUCKET_MODELS_PUBLIC,
+)
 from eosvc.credentials import CREDS, env_region
 from eosvc.logger import logger
 from eosvc.progress import TransferReporter
@@ -218,7 +223,8 @@ def s3_download_path(client, bucket, repo_prefix, rel_path, repo_dir):
       repo_dir: Local repo root Path where files will be written.
 
   Raises:
-      EOSVCError: If nothing is found at the given path, or on download failure.
+      EOSVCNothingFoundError: If no objects match the given path.
+      EOSVCError: On download failure.
   """
   rel_path = rel_path.strip().lstrip("/")
   base = repo_prefix.rstrip("/") + "/"
@@ -239,7 +245,9 @@ def s3_download_path(client, bucket, repo_prefix, rel_path, repo_dir):
       if not o["key"].endswith("/")
     ]
   if not objects:
-    raise EOSVCError(f"Nothing found at s3://{bucket}/{file_key} or s3://{bucket}/{dir_prefix}")
+    raise EOSVCNothingFoundError(
+      f"Nothing found at s3://{bucket}/{file_key} or s3://{bucket}/{dir_prefix}"
+    )
 
   targets = [(key, repo_dir / key[len(base) :].lstrip("/"), size) for key, size in objects]
 

@@ -24,3 +24,14 @@ class EOSVCError(RuntimeError):
   """Base exception raised for all eosvc errors."""
 
   pass
+
+
+class EOSVCNothingFoundError(EOSVCError):
+  """Raised when a download path matches no objects in S3.
+
+  A subclass of EOSVCError so callers that do not care about the distinction keep
+  treating it as a plain failure. Bulk operations catch it specifically to skip
+  artifact directories that a repo does not use.
+  """
+
+  pass

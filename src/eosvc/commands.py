@@ -4,7 +4,7 @@ from pathlib import Path
 from rich.panel import Panel
 from rich.text import Text
 
-from eosvc.constants import EOSVCError, BUCKET_PRIVATE
+from eosvc.constants import EOSVCError, EOSVCNothingFoundError, BUCKET_PRIVATE
 from eosvc.credentials import CREDS, write_home_env
 from eosvc.logger import logger
 from eosvc.repo import (
@@ -100,6 +100,7 @@ def cmd_download(args):
   rel_path_raw = (args.path or "").strip().lstrip("/")
 
   if rel_path_raw in {"", ".", "./"}:
+    downloaded_any = False
     for rel_dir, cat in artifacts_plan(mode):
       bucket = policy.bucket_for(cat)
       if bucket == BUCKET_PRIVATE:
@@ -108,6 +109,11 @@ def cmd_download(args):
       logger.info(f"Downloading --path {rel_dir} from s3://{bucket}/{repo}/")
       try:
         s3_download_path(client, bucket, repo, rel_dir, repo_dir)
+      except EOSVCNothingFoundError:
+        # Not every repo uses every artifact directory (e.g. a model with no fit
+        # step). Skip it rather than failing the whole bulk download.
+        logger.warning(f"Nothing at s3://{bucket}/{repo}/{rel_dir}/ - skipping.")
+        continue
       except EOSVCError as e:
         if "AccessDenied" in str(e):
           _, source, arn = CREDS.resolve(repo_dir=repo_dir, require=False)
@@ -116,7 +122,11 @@ def cmd_download(args):
           )
           raise EOSVCError(str(e) + hint)
         raise
-    logger.success("Download complete.")
+      downloaded_any = True
+    if downloaded_any:
+      logger.success("Download complete.")
+    else:
+      logger.warning(f"Nothing to download: no artifacts stored for '{repo}'.")
     return
 
   rel_path = normalize_user_path(rel_path_raw, mode)
