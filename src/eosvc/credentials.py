@@ -125,8 +125,8 @@ class CredManager:
         logger.warning(
           "Loaded .env (.config first) but boto3 did not resolve credentials. Trying AWS default chain."
         )
-    else:
-      logger.warning("No .env found in .config locations; trying AWS default chain.")
+    # No .env is not worth a warning: the AWS default chain is an equally valid
+    # source, and a failure there reports the .env paths that were checked.
 
     session = boto3.Session(region_name=env_region())
     creds = session.get_credentials()
