@@ -1,5 +1,10 @@
+import hashlib
+from pathlib import Path
+from typing import Optional, Tuple
+
 import boto3
 from botocore import UNSIGNED
+from botocore.client import BaseClient
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -8,10 +13,82 @@ from eosvc.constants import (
   EOSVCNothingFoundError,
   BUCKET_PUBLIC,
   BUCKET_MODELS_PUBLIC,
+  SHA256_METADATA_KEY,
 )
 from eosvc.credentials import CREDS, env_region
 from eosvc.logger import logger
 from eosvc.progress import TransferReporter
+
+
+def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+  """Return the sha256 of a whole local file, read in chunks.
+
+  Reading in chunks keeps memory flat for checkpoints of several gigabytes.
+
+  Parameters
+  ----------
+  path : Path
+      File to hash.
+  chunk_size : int, optional
+      Bytes read at a time. Default 1 MiB.
+
+  Returns
+  -------
+  str
+      The 64-character lowercase hex digest, as ``sha256sum`` prints it.
+
+  Raises
+  ------
+  EOSVCError
+      If the file cannot be read.
+  """
+  digest = hashlib.sha256()
+  try:
+    with open(path, "rb") as f:
+      for chunk in iter(lambda: f.read(chunk_size), b""):
+        digest.update(chunk)
+  except OSError as e:
+    raise EOSVCError(f"Could not read {path} to compute its sha256: {e}") from e
+  return digest.hexdigest()
+
+
+def s3_get_sha256(client: BaseClient, bucket: str, key: str) -> Optional[str]:
+  """Return the sha256 that eosvc recorded on an S3 object, without downloading it.
+
+  Sends one HEAD request. An unsigned client is enough for the public buckets.
+
+  Parameters
+  ----------
+  client : botocore.client.BaseClient
+      Boto3 S3 client.
+  bucket : str
+      S3 bucket name.
+  key : str
+      Full S3 key of the object.
+
+  Returns
+  -------
+  str or None
+      The hex digest stored in the object's ``sha256`` user metadata, or None if the
+      object has none (it was uploaded by an older eosvc or by another tool).
+
+  Raises
+  ------
+  EOSVCNothingFoundError
+      If the object does not exist.
+  EOSVCError
+      On any other S3 error.
+  """
+  try:
+    resp = client.head_object(Bucket=bucket, Key=key)
+  except ClientError as e:
+    code = str(e.response.get("Error", {}).get("Code", ""))
+    if code in {"404", "NoSuchKey", "NotFound"}:
+      raise EOSVCNothingFoundError(f"Nothing found at s3://{bucket}/{key}") from e
+    raise EOSVCError(f"S3 error reading the metadata of s3://{bucket}/{key}: {e}") from e
+  except BotoCoreError as e:
+    raise EOSVCError(f"S3 error reading the metadata of s3://{bucket}/{key}: {e}") from e
+  return (resp.get("Metadata") or {}).get(SHA256_METADATA_KEY) or None
 
 
 def iter_local_files(path):
@@ -262,8 +339,19 @@ def s3_download_path(client, bucket, repo_prefix, rel_path, repo_dir):
         raise EOSVCError(f"S3 download failed s3://{bucket}/{key}: {e}") from e
 
 
+def _file_state(path: Path) -> Optional[Tuple[int, int]]:
+  """Return (size, mtime in ns) of a file, or None if it is gone, to notice a change."""
+  try:
+    st = path.stat()
+  except OSError:
+    return None
+  return st.st_size, st.st_mtime_ns
+
+
 def s3_upload_path(client, bucket, repo_prefix, src_path, repo_dir):
   """Upload a local file or all files under a local directory to S3.
+
+  Each object gets the sha256 of its file as user metadata (see SHA256_METADATA_KEY).
 
   Args:
       client: Boto3 S3 client.
@@ -273,7 +361,8 @@ def s3_upload_path(client, bucket, repo_prefix, src_path, repo_dir):
       repo_dir: Local repo root Path, used to compute relative S3 keys.
 
   Raises:
-      EOSVCError: If src_path does not exist, or on upload failure.
+      EOSVCError: If src_path does not exist, a file cannot be read or changes while
+          it is uploaded, or on upload failure.
   """
   src_path = (repo_dir / src_path).resolve() if not src_path.is_absolute() else src_path.resolve()
   if not src_path.exists():
@@ -290,6 +379,18 @@ def s3_upload_path(client, bucket, repo_prefix, src_path, repo_dir):
     for file_path, key, rel, size in targets:
       try:
         with reporter.file(rel, size) as cb:
-          client.upload_file(str(file_path), bucket, key, Callback=cb)
+          before = _file_state(file_path)
+          # The ETag of a multipart upload is not the hash of the file, so the sha256
+          # goes in user metadata, where checks can read it without downloading.
+          extra_args = {"Metadata": {SHA256_METADATA_KEY: sha256_file(file_path)}}
+          client.upload_file(str(file_path), bucket, key, ExtraArgs=extra_args, Callback=cb)
       except (BotoCoreError, ClientError) as e:
         raise EOSVCError(f"S3 upload failed {file_path} -> s3://{bucket}/{key}: {e}") from e
+      # The hash is taken before the upload reads the file. If the file was written to in
+      # between, the object may not match its metadata. Size and mtime catch appends and
+      # rewrites without reading the file a third time.
+      if _file_state(file_path) != before:
+        raise EOSVCError(
+          f"{file_path} changed while it was being uploaded, so s3://{bucket}/{key} may not "
+          "match its sha256 metadata. Upload it again once nothing is writing to it."
+        )

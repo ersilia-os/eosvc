@@ -1,10 +1,14 @@
+import hashlib
 import json
 from pathlib import Path
 
+import boto3
 import pytest
+from botocore.awsrequest import AWSResponse
+from botocore.exceptions import ClientError
 
-from eosvc import commands
-from eosvc.s3 import s3_download_path
+from eosvc import cli, commands
+from eosvc.s3 import s3_download_path, s3_get_sha256, s3_upload_path, sha256_file
 
 from eosvc.constants import (
     EOSVCError,
@@ -345,11 +349,13 @@ class TestEnsureAccessLock:
 # ---------------------------------------------------------------------------
 
 class _FakeS3Client:
-    """Minimal list_objects_v2 stub returning keys from a fixed inventory."""
+    """Minimal S3 stub over a fixed inventory of keys and their user metadata."""
 
-    def __init__(self, keys=()):
+    def __init__(self, keys=(), metadata=None):
         self.keys = list(keys)
+        self.metadata = dict(metadata or {})
         self.downloaded = []
+        self.uploaded = []
 
     def list_objects_v2(self, Bucket, Prefix, **kwargs):
         contents = [{"Key": k, "Size": 1} for k in self.keys if k.startswith(Prefix)]
@@ -358,6 +364,16 @@ class _FakeS3Client:
     def download_file(self, bucket, key, dest, Callback=None):
         self.downloaded.append(key)
         Path(dest).write_text("x")
+
+    def upload_file(self, Filename, Bucket, Key, ExtraArgs=None, Callback=None):
+        self.uploaded.append((Key, ExtraArgs))
+        self.keys.append(Key)
+        self.metadata[Key] = dict((ExtraArgs or {}).get("Metadata") or {})
+
+    def head_object(self, Bucket, Key):
+        if Key not in self.keys:
+            raise ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "HeadObject")
+        return {"Metadata": self.metadata.get(Key, {})}
 
 
 class TestS3DownloadPathMissing:
@@ -422,3 +438,221 @@ class TestCmdDownloadBulkSkipsMissing:
 
         with pytest.raises(EOSVCError):
             commands.cmd_download(_Args("model/framework/fit"))
+
+
+# ---------------------------------------------------------------------------
+# sha256: computed on upload, stored as S3 user metadata, read back with HEAD
+# ---------------------------------------------------------------------------
+
+SHA256_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+SHA256_EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+
+class TestSha256File:
+    def test_known_digest(self, tmp_path):
+        f = tmp_path / "abc.txt"
+        f.write_bytes(b"abc")
+        assert sha256_file(f) == SHA256_ABC
+
+    def test_empty_file(self, tmp_path):
+        f = tmp_path / "empty.txt"
+        f.write_bytes(b"")
+        assert sha256_file(f) == SHA256_EMPTY
+
+    def test_chunked_read_hashes_the_whole_file(self, tmp_path):
+        # Several chunks plus a partial one: the digest must cover every byte.
+        data = bytes(range(256)) * 41
+        f = tmp_path / "blob.bin"
+        f.write_bytes(data)
+        assert sha256_file(f, chunk_size=1000) == hashlib.sha256(data).hexdigest()
+
+    def test_unreadable_file_raises_eosvc_error(self, tmp_path):
+        with pytest.raises(EOSVCError, match="sha256"):
+            sha256_file(tmp_path / "missing.csv")
+
+
+class TestS3UploadPathSha256:
+    def test_every_object_gets_its_sha256_as_metadata(self, tmp_path):
+        data_dir = tmp_path / "model" / "framework" / "fit" / "training_data" / "data"
+        data_dir.mkdir(parents=True)
+        (data_dir / "a.csv").write_bytes(b"abc")
+        (data_dir / "b.csv").write_bytes(b"")
+        client = _FakeS3Client()
+
+        s3_upload_path(client, "bkt", "eos1234", Path("model/framework/fit"), tmp_path)
+
+        prefix = "eos1234/model/framework/fit/training_data/data/"
+        assert dict(client.uploaded) == {
+            prefix + "a.csv": {"Metadata": {"sha256": SHA256_ABC}},
+            prefix + "b.csv": {"Metadata": {"sha256": SHA256_EMPTY}},
+        }
+
+    def test_single_file_upload(self, tmp_path):
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "x.csv").write_bytes(b"abc")
+        client = _FakeS3Client()
+
+        s3_upload_path(client, "bkt", "repo", Path("data/x.csv"), tmp_path)
+
+        assert client.uploaded == [("repo/data/x.csv", {"Metadata": {"sha256": SHA256_ABC}})]
+
+    def test_header_name_on_the_wire(self, tmp_path):
+        # A real boto3 client, so the transfer manager accepts the ExtraArgs and builds the
+        # request; the request is caught before it is sent, so there is no network call.
+        client = boto3.client(
+            "s3", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="y"
+        )
+        sent = {}
+
+        class _Raw:
+            def stream(self, **kwargs):
+                yield b""
+
+        def fake_send(request, **kwargs):
+            sent.update({k.lower(): v for k, v in request.headers.items()})
+            return AWSResponse(request.url, 200, {}, _Raw())
+
+        client.meta.events.register("before-send.s3.PutObject", fake_send)
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "x.csv").write_bytes(b"abc")
+
+        s3_upload_path(client, BUCKET_PUBLIC, "repo", Path("data/x.csv"), tmp_path)
+
+        value = sent["x-amz-meta-sha256"]
+        value = value.decode() if isinstance(value, bytes) else value
+        assert value == SHA256_ABC
+
+    def test_file_changed_during_upload_raises(self, tmp_path):
+        # The hash is taken first; a write before the upload ends could leave an object
+        # that does not match its metadata, so the upload must not pass silently.
+        class _Appending(_FakeS3Client):
+            def upload_file(self, Filename, Bucket, Key, ExtraArgs=None, Callback=None):
+                super().upload_file(Filename, Bucket, Key, ExtraArgs, Callback)
+                with open(Filename, "ab") as f:
+                    f.write(b"more")
+
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "x.csv").write_bytes(b"abc")
+
+        with pytest.raises(EOSVCError, match="changed while it was being uploaded"):
+            s3_upload_path(_Appending(), "bkt", "repo", Path("data"), tmp_path)
+
+    def test_file_deleted_during_upload_raises(self, tmp_path):
+        class _Deleting(_FakeS3Client):
+            def upload_file(self, Filename, Bucket, Key, ExtraArgs=None, Callback=None):
+                super().upload_file(Filename, Bucket, Key, ExtraArgs, Callback)
+                Path(Filename).unlink()
+
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "x.csv").write_bytes(b"abc")
+
+        with pytest.raises(EOSVCError, match="changed while it was being uploaded"):
+            s3_upload_path(_Deleting(), "bkt", "repo", Path("data"), tmp_path)
+
+
+class TestS3GetSha256:
+    def test_returns_recorded_value(self):
+        client = _FakeS3Client(["repo/data/x.csv"], {"repo/data/x.csv": {"sha256": SHA256_ABC}})
+        assert s3_get_sha256(client, "bkt", "repo/data/x.csv") == SHA256_ABC
+
+    def test_returns_none_without_metadata(self):
+        # Objects uploaded before eosvc recorded the sha256 have no metadata.
+        client = _FakeS3Client(["repo/data/x.csv"])
+        assert s3_get_sha256(client, "bkt", "repo/data/x.csv") is None
+
+    def test_missing_object_raises_nothing_found(self):
+        with pytest.raises(EOSVCNothingFoundError):
+            s3_get_sha256(_FakeS3Client(), "bkt", "repo/data/x.csv")
+
+    def test_other_s3_errors_raise_eosvc_error(self):
+        class _Denied(_FakeS3Client):
+            def head_object(self, Bucket, Key):
+                raise ClientError({"Error": {"Code": "403", "Message": "Forbidden"}}, "HeadObject")
+
+        with pytest.raises(EOSVCError) as excinfo:
+            s3_get_sha256(_Denied(), "bkt", "repo/data/x.csv")
+        assert not isinstance(excinfo.value, EOSVCNothingFoundError)
+
+    def test_round_trip_with_upload(self, tmp_path):
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "x.csv").write_bytes(b"abc")
+        client = _FakeS3Client()
+        s3_upload_path(client, "bkt", "repo", Path("data"), tmp_path)
+        assert s3_get_sha256(client, "bkt", "repo/data/x.csv") == sha256_file(
+            tmp_path / "data" / "x.csv"
+        )
+
+
+class TestCmdSha256:
+    PREFIX = "eos1234/model/framework/fit/training_data/"
+
+    def _model_repo(self, tmp_path, monkeypatch, client):
+        (tmp_path / "access.json").write_text(
+            json.dumps({"checkpoints": "public", "fit": "public"})
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(commands, "repo_name", lambda repo_dir: "eos1234")
+        monkeypatch.setattr(commands, "s3_for_read", lambda bucket, repo_dir: client)
+
+    def test_prints_sha256sum_lines(self, tmp_path, monkeypatch, capsys):
+        keys = [self.PREFIX + "data/a.csv", self.PREFIX + "README.md"]
+        client = _FakeS3Client(keys, {k: {"sha256": SHA256_ABC} for k in keys})
+        self._model_repo(tmp_path, monkeypatch, client)
+
+        commands.cmd_sha256(_Args("fit/training_data"))
+
+        out = capsys.readouterr().out.splitlines()
+        assert out == [
+            f"{SHA256_ABC}  model/framework/fit/training_data/data/a.csv",
+            f"{SHA256_ABC}  model/framework/fit/training_data/README.md",
+        ]
+
+    def test_single_file_path(self, tmp_path, monkeypatch, capsys):
+        key = self.PREFIX + "data/a.csv"
+        client = _FakeS3Client([key], {key: {"sha256": SHA256_ABC}})
+        self._model_repo(tmp_path, monkeypatch, client)
+
+        commands.cmd_sha256(_Args("fit/training_data/data/a.csv"))
+
+        out = capsys.readouterr().out
+        assert out == f"{SHA256_ABC}  model/framework/fit/training_data/data/a.csv\n"
+
+    def test_unrecorded_files_go_to_stderr_and_exit_1(self, tmp_path, monkeypatch, capsys):
+        recorded, old = self.PREFIX + "data/a.csv", self.PREFIX + "data/old.csv"
+        client = _FakeS3Client([recorded, old], {recorded: {"sha256": SHA256_ABC}})
+        self._model_repo(tmp_path, monkeypatch, client)
+
+        with pytest.raises(SystemExit) as excinfo:
+            commands.cmd_sha256(_Args("fit"))
+
+        assert excinfo.value.code == 1
+        captured = capsys.readouterr()
+        assert captured.out == f"{SHA256_ABC}  model/framework/fit/training_data/data/a.csv\n"
+        err = " ".join(captured.err.split())  # Rich wraps long lines
+        assert "No sha256 in S3: model/framework/fit/training_data/data/old.csv" in err
+        assert "1 of 2 file(s) have no sha256 in S3" in err
+
+    def test_bulk_path_covers_both_model_folders(self, tmp_path, monkeypatch, capsys):
+        ckpt, fit = "eos1234/model/checkpoints/w.pt", self.PREFIX + "data/a.csv"
+        metadata = {ckpt: {"sha256": SHA256_EMPTY}, fit: {"sha256": SHA256_ABC}}
+        client = _FakeS3Client([ckpt, fit], metadata)
+        self._model_repo(tmp_path, monkeypatch, client)
+
+        commands.cmd_sha256(_Args("."))
+
+        out = capsys.readouterr().out.splitlines()
+        assert out == [
+            f"{SHA256_EMPTY}  model/checkpoints/w.pt",
+            f"{SHA256_ABC}  model/framework/fit/training_data/data/a.csv",
+        ]
+
+    def test_nothing_found_raises(self, tmp_path, monkeypatch):
+        self._model_repo(tmp_path, monkeypatch, _FakeS3Client())
+        with pytest.raises(EOSVCNothingFoundError, match="model/framework/fit/training_data"):
+            commands.cmd_sha256(_Args("fit/training_data"))
+
+    def test_parser_wires_the_command(self):
+        args = cli.build_parser().parse_args(["sha256", "--path", "fit/training_data"])
+        assert args.func is commands.cmd_sha256
+        assert args.path == "fit/training_data"
+        assert cli.build_parser().parse_args(["sha256"]).path == "."

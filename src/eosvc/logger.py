@@ -20,6 +20,7 @@ class Logger:
 
   def __init__(self):
     self.console = Console()
+    self._err_console = Console(stderr=True)
     self._verbose = True
 
   def set_verbosity(self, verbose):
@@ -33,8 +34,10 @@ class Logger:
   def info(self, msg):
     self.console.print(Text(str(msg)))
 
-  def warning(self, msg):
-    self.console.print(Text.assemble(("⚠ ", "yellow"), (str(msg), "yellow")))
+  def warning(self, msg, stderr=False):
+    # stderr=True keeps the warning out of output meant for piping (e.g. `eosvc sha256`).
+    console = self._err_console if stderr else self.console
+    console.print(Text.assemble(("⚠ ", "yellow"), (str(msg), "yellow")))
 
   def error(self, msg):
     self.console.print(Text.assemble(("✗ ", "red"), (str(msg), "red")))

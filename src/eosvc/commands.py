@@ -1,3 +1,4 @@
+import argparse
 import subprocess
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from eosvc.s3 import (
   s3_list_objects,
   s3_resolve_keys,
   s3_delete_keys,
+  s3_get_sha256,
 )
 from eosvc.view import (
   local_files_map,
@@ -256,6 +258,74 @@ def cmd_view(args):
     strip=rel_dir,
     max_depth=args.max_depth,
   )
+
+
+def cmd_sha256(args: argparse.Namespace) -> None:
+  """Print the sha256 recorded in S3 for each remote file under a path.
+
+  Reads the metadata that ``upload`` writes, with one HEAD request per file, so
+  nothing is downloaded. Each line is ``<sha256>  <path>``, the format of
+  ``sha256sum``, with the path relative to the repo root; from the repo root,
+  ``eosvc sha256 --path fit | sha256sum -c`` checks the local copies. Files with no
+  recorded sha256 are listed in a warning on stderr, so they never reach that pipe,
+  and make the command exit with status 1. Use --path . for all managed directories.
+
+  Parameters
+  ----------
+  args : argparse.Namespace
+      Parsed arguments; ``args.path`` is the repo-relative path to inspect.
+
+  Raises
+  ------
+  EOSVCNothingFoundError
+      If no remote file matches the path.
+  EOSVCError
+      On S3 errors, or if the path is not a managed path.
+  SystemExit
+      With status 1, after every line is printed, if any file has no recorded sha256.
+  """
+  repo_dir = find_repo_root(Path.cwd())
+  policy, mode = load_access(repo_dir)
+  ensure_access_lock(repo_dir, policy, mode)
+  repo = repo_name(repo_dir)
+
+  rel_path_raw = (args.path or ".").strip().lstrip("/")
+  if rel_path_raw in {"", ".", "./"}:
+    plan = artifacts_plan(mode)
+  else:
+    rel_path = normalize_user_path(rel_path_raw, mode)
+    plan = [(rel_path, category_for_path(rel_path, mode))]
+
+  base = f"{repo}/"
+  n_files = 0
+  unrecorded = []
+  for rel, cat in plan:
+    bucket = policy.bucket_for(cat)
+    client = s3_for_read(bucket, repo_dir)
+    for obj in s3_resolve_keys(client, bucket, repo, rel):
+      n_files += 1
+      path = obj["key"][len(base) :]
+      sha256 = s3_get_sha256(client, bucket, obj["key"])
+      if sha256 is None:
+        unrecorded.append(path)
+      else:
+        # Plain print: Rich would wrap long lines and break the sha256sum format.
+        print(f"{sha256}  {path}", flush=True)
+
+  if n_files == 0:
+    where = "any managed directory" if len(plan) > 1 else plan[0][0]
+    raise EOSVCNothingFoundError(f"Nothing found in S3 for '{repo}' at {where}.")
+  if unrecorded:
+    for path in unrecorded:
+      logger.warning(f"No sha256 in S3: {path}", stderr=True)
+    logger.warning(
+      f"{len(unrecorded)} of {n_files} file(s) have no sha256 in S3: they were uploaded by an "
+      "older eosvc or another tool. Upload them again with eosvc to record it.",
+      stderr=True,
+    )
+    # Not EOSVCError: main() would print it on stdout, inside the sha256sum lines. Status 1
+    # means "a file could not be checked", as with sha256sum -c; errors keep status 2.
+    raise SystemExit(1)
 
 
 def _print_delete_warning(console, n_files, n_bytes):

@@ -138,6 +138,11 @@ main() {
   header "MODEL: upload (all managed roots via --path .)"
   ( cd eosdev && run "$EVC" upload --path . )
 
+  header "MODEL: sha256 recorded on upload"
+  ( cd eosdev && run "$EVC" sha256 --path model/framework/fit/test-fit )
+  # No "run" wrapper here: its "==>" line would be piped into sha256sum.
+  ( cd eosdev && "$EVC" sha256 --path model/framework/fit/test-fit | sha256sum -c )
+
   header "MODEL: download (specific paths)"
   ( cd eosdev && run_may_fail "$EVC" download --path model/checkpoints )
   ( cd eosdev && run_may_fail "$EVC" download --path checkpoints )
@@ -166,6 +171,9 @@ main() {
 
   header "STANDARD: upload (all managed roots via --path .)"
   ( cd evc-dev-analysis && run "$EVC" upload --path . )
+
+  header "STANDARD: sha256 recorded on upload"
+  ( cd evc-dev-analysis && run "$EVC" sha256 --path data/test )
 
   header "STANDARD: download (specific paths)"
   ( cd evc-dev-analysis && run_may_fail "$EVC" download --path data )

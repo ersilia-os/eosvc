@@ -1,6 +1,6 @@
 import argparse
 
-from eosvc.commands import cmd_config, cmd_delete, cmd_download, cmd_upload, cmd_view
+from eosvc.commands import cmd_config, cmd_delete, cmd_download, cmd_sha256, cmd_upload, cmd_view
 from eosvc.constants import EOSVCError
 from eosvc.logger import logger
 
@@ -46,6 +46,17 @@ def build_parser():
     help="Limit tree depth; folders deeper than this are collapsed to a rollup. Default: unlimited.",
   )
   p_view.set_defaults(func=cmd_view)
+
+  p_sha = sub.add_parser(
+    "sha256",
+    help="Print the sha256 recorded in S3 for each remote file under a path (no download)",
+  )
+  p_sha.add_argument(
+    "--path",
+    default=".",
+    help="Relative path to inspect (e.g. fit/training_data/data). Defaults to '.' (all managed directories).",
+  )
+  p_sha.set_defaults(func=cmd_sha256)
 
   p_del = sub.add_parser(
     "delete", help="Delete a file/folder from S3 by relative path (remote only)"

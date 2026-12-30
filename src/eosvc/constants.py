@@ -13,6 +13,10 @@ MODEL_ROOT = "model"
 MODEL_CHECKPOINTS = "model/checkpoints"
 MODEL_FRAMEWORK_FIT = "model/framework/fit"
 
+# S3 user metadata key that holds the sha256 of every file eosvc uploads. S3 serves it
+# as the x-amz-meta-sha256 header, so the hash can be read without downloading the file.
+SHA256_METADATA_KEY = "sha256"
+
 EOSVC_META_DIR = ".eosvc"
 ACCESS_LOCK_FILE = "access.lock.json"
 
