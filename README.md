@@ -1,6 +1,6 @@
 # Ersilia Version Control
 
-`eosvc` is a small CLI for syncing large artifacts to **S3**, while your code remains in **Git**. It uploads and downloads with live progress, shows a colored **local ↔ remote diff** (`view`), and can **delete** remote artifacts with explicit, guarded confirmation.
+`eosvc` is a small CLI for syncing large artifacts to **S3**, while your code remains in **Git**. It uploads and downloads with live progress, records the **sha256** of every uploaded file in S3 (`sha256`), shows a colored **local ↔ remote diff** (`view`), and can **delete** remote artifacts with explicit, guarded confirmation.
 
 `eosvc` supports two repo types (detected from `access.json`):
 * **Standard repos**: manage `data/` and `output/`
@@ -315,6 +315,8 @@ eosvc download --path model/checkpoints/
 eosvc download --path model/framework/fit/
 ```
 
+`download` overwrites local files with the S3 copy, including files that git tracks. Do not keep the same file in both git and S3.
+
 ### upload
 
 Upload a file or folder to S3 (requires credentials):
@@ -324,6 +326,38 @@ eosvc upload --path output/some_folder
 eosvc upload --path data/test
 eosvc upload --path model/checkpoints/test-run
 eosvc upload --path model/framework/fit/test-fit
+```
+
+`upload` sends every file under the path, whether or not git ignores it. It also stores the sha256 of each file on its S3 object, as user metadata with the key `sha256` (the `x-amz-meta-sha256` header). S3's own ETag is not a hash of the whole file when a large file is uploaded in parts, so this is what lets a check compare a file in S3 with a known sha256 without downloading it. Uploading a file again rewrites the value. If a file changes while it is being uploaded, `upload` stops with an error, because the object might not match its sha256; upload it again once nothing is writing to it.
+
+### sha256
+
+Print the sha256 recorded in S3 for each remote file under a path. Nothing is downloaded: `eosvc` sends one HEAD request per file, and public buckets need no credentials.
+
+```bash
+eosvc sha256 --path fit/training_data/data
+eosvc sha256 --path model/checkpoints/weights.pt
+eosvc sha256                   # all managed directories
+```
+
+Each line has the format of `sha256sum`, with the path relative to the repo root:
+
+```text
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  model/framework/fit/training_data/data/a.csv
+```
+
+So, from the repo root, this checks that your local copies match S3 (`shasum -a 256 -c` on macOS):
+
+```bash
+eosvc sha256 --path fit/training_data/data | sha256sum -c
+```
+
+Files uploaded by an older `eosvc` or another tool have no recorded sha256. They are listed in a warning on stderr, never on stdout, and `eosvc sha256` then exits with status 1 (other errors exit with 2). Upload them again to record it.
+
+Without `eosvc`, read the header from a public bucket with `curl`:
+
+```bash
+curl -sI https://eosvc-models-public.s3.amazonaws.com/<model>/model/framework/fit/training_data/data/<file>.csv | grep -i x-amz-meta-sha256
 ```
 
 ### delete
